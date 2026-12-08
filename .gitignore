@@ -1,0 +1,13 @@
+/reference/
+/data/
+/datasets/
+/runs/
+/outputs/
+/dist/
+*.pt
+*.pth
+*.ckpt
+__pycache__/
+.venv/
+.ipynb_checkpoints/
+/docs/paper.pdf
