@@ -1,0 +1,6 @@
+# Dataset dsads. Angka paper dari Figure 2 (TinierHAR), untuk analisis.
+dataset: dsads
+paper:
+  f1: 86.6
+  params: 37700
+  macs: 2300000
