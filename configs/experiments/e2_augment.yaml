@@ -1,0 +1,7 @@
+# E2: augmentasi training (jitter, scaling, magnitude warp), peluang 0.5 per sampel.
+name: e2_augment
+augment:
+  p: 0.5
+  jitter: 0.05
+  scaling: 0.1
+  magnitude_warp: 0.2

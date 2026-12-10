@@ -1,0 +1,4 @@
+# E3a: label smoothing 0.1 (hanya loss training).
+name: e3_label_smoothing
+train:
+  label_smoothing: 0.1

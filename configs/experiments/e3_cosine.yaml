@@ -1,0 +1,4 @@
+# E3b: cosine LR schedule (pengganti ReduceLROnPlateau).
+name: e3_cosine
+train:
+  scheduler: cosine

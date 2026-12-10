@@ -14,6 +14,7 @@ import numpy as np
 @dataclass
 class Recording:
     """Data mentah satu dataset, semua subjek digabung baris demi baris (waktu)."""
+
     x: np.ndarray            # (N, C) float32, sinyal sensor
     y: np.ndarray            # (N,)   int, label per sampel (indeks ke label_names, termasuk kelas null)
     subject: np.ndarray      # (N,)   int, id subjek
@@ -29,10 +30,12 @@ def sliding_window_starts(block, window, step):
     Paper Sec. 4: window 4 detik, overlap 50% -> step = window // 2.
     Sama dengan resmi: window dibuat selama start + window <= akhir blok.
     """
+    if len(block) == 0:
+        return np.array([], dtype=np.int64)
     edges = np.flatnonzero(np.diff(block)) + 1
     bounds = np.concatenate([[0], edges, [len(block)]])
-    starts = [np.arange(s, e - window + 1, step) for s, e in zip(bounds[:-1], bounds[1:])]
-    return np.concatenate(starts) if starts else np.array([], dtype=int)
+    starts = [np.arange(s, e - window + 1, step, dtype=np.int64) for s, e in zip(bounds[:-1], bounds[1:])]
+    return np.concatenate(starts) if starts else np.array([], dtype=np.int64)
 
 
 class HARData:
@@ -52,7 +55,10 @@ class HARData:
         # Label window = label sampel yang paling sering muncul (mode), seri -> label terkecil
         # (sama dengan pandas .mode().loc[0] di kode resmi)
         n_lab = len(rec.label_names)
-        modes = np.array([np.bincount(rec.y[s:s + window], minlength=n_lab).argmax() for s in starts])
+        modes = np.array(
+            [np.bincount(rec.y[s:s + window], minlength=n_lab).argmax() for s in starts],
+            dtype=np.int64,
+        )
 
         keep = ~np.isin(modes, rec.null_labels)  # buang window yang mayoritas kelas null
         self.starts, modes = starts[keep], modes[keep]
@@ -61,7 +67,7 @@ class HARData:
         # Label dipetakan ulang ke 0..K-1 (urutan asli dipertahankan)
         kept_labels = [i for i in range(n_lab) if i not in rec.null_labels]
         remap = {old: new for new, old in enumerate(kept_labels)}
-        self.y = np.array([remap[m] for m in modes], dtype=np.int64)
+        self.y = np.array([remap[int(m)] for m in modes], dtype=np.int64)
         self.class_names = [rec.label_names[i] for i in kept_labels]
         self.n_classes = len(kept_labels)
         self.n_channels = rec.x.shape[1]
@@ -92,7 +98,10 @@ class HARData:
         offsets = np.arange(self.window)
         out = {}
         for name, idx in [("train", train_idx), ("val", val_idx), ("test", test_idx)]:
-            X = x_norm[self.starts[idx][:, None] + offsets]  # (n, T, C)
+            if len(idx) == 0:
+                X = np.empty((0, self.window, self.n_channels), dtype=np.float32)
+            else:
+                X = x_norm[self.starts[idx][:, None] + offsets]  # (n, T, C)
             out[name] = (X, self.y[idx])
         return out
 
