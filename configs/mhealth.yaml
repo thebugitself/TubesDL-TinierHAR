@@ -1,0 +1,6 @@
+# Dataset mhealth. Angka paper dari Figure 2 (TinierHAR), untuk analisis.
+dataset: mhealth
+paper:
+  f1: 92.3
+  params: 20500
+  macs: 2400000
