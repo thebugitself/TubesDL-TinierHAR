@@ -49,7 +49,7 @@ def run_notebook(ds):
 from google.colab import drive
 drive.mount("/content/drive")'''),
         code('''
-REPO_URL = "https://github.com/ISI_USERNAME/ISI_REPO.git"   # <- ganti dengan URL repo kelompok
+REPO_URL = "https://github.com/thebugitself/TubesDL-TinierHAR.git"  
 !git clone $REPO_URL /content/tinierhar || git -C /content/tinierhar pull
 %cd /content/tinierhar
 !pip install -q -r requirements.txt'''),
