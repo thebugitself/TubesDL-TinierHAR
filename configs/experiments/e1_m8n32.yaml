@@ -1,0 +1,5 @@
+# E1: scaling model lebih besar (Paper Sec. 5.2 / Fig. 6: F1 naik seiring ukuran). M=8 blok conv, N=32 unit GRU.
+name: e1_m8n32
+model:
+  n_blocks: 8
+  gru_hidden: 32

@@ -1,0 +1,6 @@
+# E1b: M=8, N=32 + filter 8 (blok pertama) -> lebih lebar lagi.
+name: e1_m8n32_f8
+model:
+  n_blocks: 8
+  gru_hidden: 32
+  n_filters: 8
