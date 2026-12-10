@@ -1,0 +1,6 @@
+# Dataset uci. Angka paper dari Figure 2 (TinierHAR), untuk analisis.
+dataset: uci
+paper:
+  f1: 95.5
+  params: 9600
+  macs: 637400
