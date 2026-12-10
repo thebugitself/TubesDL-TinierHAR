@@ -1,57 +1,6 @@
-# PAMAP2 dataset configuration for TinierHAR
-# Reference: Table 1 in Bian et al. (ISWC '25)
-#   Sensor: 2xAcc/Gyro/Mag | Subjects: 9 | Classes: 12 | Channels: 18 | Freq: 33 Hz | SW: 4s
-
-dataset:
-  name: pamap2
-  data_dir: data/pamap2
-  download_url: https://archive.ics.uci.edu/static/public/231/pamap2+physical+activity+monitoring.zip
-  orig_freq: 100
-  target_freq: 33
-  downsample_step: 3       # 100 Hz -> ~33.3 Hz
-  window_seconds: 4.0
-  window_size: 132         # 4s * 33 Hz
-  step_size: 66            # 2s overlap (50%)
-  n_channels: 18
-  n_classes: 12
-  n_subjects: 9
-  cv_strategy: loso        # Leave-One-Subject-Out (9 folds)
-
-  # 12 standard PAMAP2 activity IDs (excluding transient 0 and rare activities)
-  activity_ids: [1, 2, 3, 4, 5, 6, 7, 12, 13, 16, 17, 24]
-  activity_names:
-    1: lying
-    2: sitting
-    3: standing
-    4: walking
-    5: running
-    6: cycling
-    7: nordic_walking
-    12: ascending_stairs
-    13: descending_stairs
-    16: vacuum_cleaning
-    17: ironing
-    24: rope_jumping
-
-  # 18 channels: 2x (3D Acc 16g + 3D Gyro + 3D Mag) from Hand & Ankle IMUs
-  # Column indices in raw PAMAP2 .dat files (0-indexed):
-  #   Hand  IMU: Acc16g [4,5,6], Gyro [10,11,12], Mag [13,14,15]
-  #   Ankle IMU: Acc16g [38,39,40], Gyro [44,45,46], Mag [47,48,49]
-  sensor_cols: [4, 5, 6, 10, 11, 12, 13, 14, 15, 38, 39, 40, 44, 45, 46, 47, 48, 49]
-
-data:
-  batch_size: 64
-  val_ratio: 0.1
-  normalize: true
-  num_workers: 2
-
-training:
-  epochs: 150
-  learning_rate: 0.001
-  weight_decay: 0.0001
-  scheduler:
-    type: reduce_on_plateau
-    factor: 0.1
-    patience: 7
-  early_stopping:
-    patience: 15
+# Dataset pamap2. Angka paper dari Figure 2 (TinierHAR), untuk analisis.
+dataset: pamap2
+paper:
+  f1: 76.9
+  params: 16700
+  macs: 1200000

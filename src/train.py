@@ -1,513 +1,180 @@
-"""Training pipeline for TinierHAR.
+"""Training + evaluasi TinierHAR per fold & seed, bisa di-resume (fold/seed yang sudah selesai dilewati).
 
-Implements the experimental setup from:
-Bian et al. (ISWC '25), "TinierHAR: Towards Ultra-Lightweight Deep Learning Models
-for Efficient Human Activity Recognition on Edge Devices" (Section 4):
-- Optimizer: AdamW (lr=1e-3)
-- Scheduler: ReduceLROnPlateau (factor=0.1, patience=7) or CosineAnnealingLR
-- Early stopping: patience=15 on validation loss
-- Loss: CrossEntropyLoss (optional label_smoothing on train only)
-- Evaluation: Leave-One-Subject-Out (LOSO) / grouped CV across 5 seeds (1..5)
-- Checkpointing: best model per (seed, fold) + atomic JSON resume state
+Contoh:
+  python -m src.train --dataset mhealth --seeds 1 2 3 4 5 --out runs
+  python -m src.train --dataset mhealth --quick          # 1 fold, 1 seed, 5 epoch (smoke test)
+
+Hasil: <out>/<dataset>/<name>/seed_<s>/fold_<i>.json (+ fold_<i>.pt = checkpoint terbaik)
 """
-
-from __future__ import annotations
-
 import argparse
 import copy
 import json
 import os
 import random
-import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
 import torch
 import torch.nn as nn
-from sklearn.metrics import accuracy_score, f1_score
-from torch.utils.data import DataLoader
 import yaml
 
+from .augment import Augmenter
+from .data import load_dataset
+from .metrics import accuracy, count_macs, count_params, macro_f1
+from .models.tinierhar import TinierHAR
 
-def deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
-    """Recursively merge `override` into a copy of `base`."""
-    result = copy.deepcopy(base)
-    for key, val in (override or {}).items():
-        if isinstance(val, dict) and isinstance(result.get(key), dict):
-            result[key] = deep_merge(result[key], val)
-        else:
-            result[key] = copy.deepcopy(val)
-    return result
+ROOT = Path(__file__).resolve().parents[1]
 
 
-def load_config(
-    config_path: str | Path,
-    default_path: Optional[str | Path] = "configs/default.yaml",
-    experiment_path: Optional[str | Path] = None,
-) -> Dict[str, Any]:
-    """Load YAML config layered as default -> dataset -> experiment."""
-    cfg: Dict[str, Any] = {}
-    if default_path and Path(default_path).exists():
-        with open(default_path, "r", encoding="utf-8") as f:
-            cfg = yaml.safe_load(f) or {}
-
-    with open(config_path, "r", encoding="utf-8") as f:
-        ds_cfg = yaml.safe_load(f) or {}
-    cfg = deep_merge(cfg, ds_cfg)
-
-    if experiment_path:
-        with open(experiment_path, "r", encoding="utf-8") as f:
-            exp_cfg = yaml.safe_load(f) or {}
-        cfg = deep_merge(cfg, exp_cfg)
-
+def load_config(dataset, extra_config=None):
+    """default.yaml <- configs/<dataset>.yaml <- --config (merge dict bersarang)."""
+    def merge(a, b):
+        for k, v in b.items():
+            a[k] = merge(a.get(k, {}), v) if isinstance(v, dict) and isinstance(a.get(k), dict) else v
+        return a
+    cfg = yaml.safe_load(open(ROOT / "configs/default.yaml"))
+    cfg = merge(cfg, yaml.safe_load(open(ROOT / f"configs/{dataset}.yaml")))
+    if extra_config:
+        cfg = merge(cfg, yaml.safe_load(open(extra_config)))
     return cfg
 
 
-def seed_everything(seed: int) -> None:
-    """Set random seeds for Python, NumPy, and PyTorch."""
+def set_seed(seed):
+    """Seed semua sumber acak (spec tugas + sama dengan resmi: dipanggil di awal tiap fold)."""
+    os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
+    torch.cuda.manual_seed_all(seed)
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
-
-
-def atomic_write_json(path: str | Path, payload: Dict[str, Any]) -> None:
-    """Atomically write JSON to `path` via a temp file + os.replace."""
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(
-        dir=str(target.parent), prefix=".tmp_", suffix=".json"
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, target)
-    except Exception:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-        raise
-
-
-def load_json(path: str | Path) -> Dict[str, Any]:
-    """Load JSON file if it exists, else return empty dict."""
-    target = Path(path)
-    if not target.exists():
-        return {}
-    with open(target, "r", encoding="utf-8") as f:
-        return json.load(f)
-
-
-class EarlyStopping:
-    """Stop training when monitored validation loss stops improving."""
-
-    def __init__(self, patience: int = 15, min_delta: float = 0.0) -> None:
-        self.patience = patience
-        self.min_delta = min_delta
-        self.best_loss: Optional[float] = None
-        self.counter: int = 0
-        self.should_stop: bool = False
-
-    def step(self, val_loss: float) -> bool:
-        """Update state with current `val_loss`. Returns True if improved."""
-        if self.best_loss is None or val_loss < (self.best_loss - self.min_delta):
-            self.best_loss = val_loss
-            self.counter = 0
-            return True
-        self.counter += 1
-        if self.counter >= self.patience:
-            self.should_stop = True
-        return False
-
-
-def build_optimizer(model: nn.Module, cfg: Dict[str, Any]) -> torch.optim.Optimizer:
-    """Create AdamW (default) or Adam optimizer from config."""
-    train_cfg = cfg.get("training", {})
-    lr = float(train_cfg.get("learning_rate", 1e-3))
-    weight_decay = float(train_cfg.get("weight_decay", 1e-4))
-    opt_name = str(train_cfg.get("optimizer", "adamw")).lower()
-    if opt_name == "adamw":
-        return torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
-    if opt_name == "adam":
-        return torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
-    raise ValueError(f"Unsupported optimizer: {opt_name}")
-
-
-def build_scheduler(
-    optimizer: torch.optim.Optimizer, cfg: Dict[str, Any]
-) -> Tuple[Any, str]:
-    """Create LR scheduler and return (scheduler, kind)."""
-    train_cfg = cfg.get("training", {})
-    sched_cfg = train_cfg.get("scheduler", {})
-    sched_type = str(sched_cfg.get("type", "reduce_on_plateau")).lower()
-
-    if sched_type == "reduce_on_plateau":
-        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-            optimizer,
-            mode="min",
-            factor=float(sched_cfg.get("factor", 0.1)),
-            patience=int(sched_cfg.get("patience", 7)),
-            min_lr=float(sched_cfg.get("min_lr", 1e-6)),
-        )
-        return scheduler, "plateau"
-
-    if sched_type == "cosine":
-        t_max = int(train_cfg.get("epochs", 150))
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimizer,
-            T_max=t_max,
-            eta_min=float(sched_cfg.get("min_lr", 1e-6)),
-        )
-        return scheduler, "epoch"
-
-    raise ValueError(f"Unsupported scheduler type: {sched_type}")
-
-
-def compute_classification_metrics(
-    y_true: np.ndarray, y_pred: np.ndarray
-) -> Dict[str, float]:
-    """Compute Macro-F1 and Accuracy."""
-    return {
-        "macro_f1": float(f1_score(y_true, y_pred, average="macro", zero_division=0)),
-        "accuracy": float(accuracy_score(y_true, y_pred)),
-    }
-
-
-def _unpack_batch(batch: Any) -> Tuple[torch.Tensor, torch.Tensor]:
-    if isinstance(batch, (list, tuple)) and len(batch) >= 2:
-        return batch[0], batch[1]
-    raise ValueError("Expected batch to be a (x, y) tuple or list.")
-
-
-def train_one_epoch(
-    model: nn.Module,
-    loader: DataLoader,
-    optimizer: torch.optim.Optimizer,
-    criterion: nn.Module,
-    device: torch.device,
-    grad_clip: Optional[float] = 1.0,
-    augment_fn: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
-) -> float:
-    """Run one training epoch and return mean loss."""
-    model.train()
-    total_loss = 0.0
-    total_samples = 0
-
-    for batch in loader:
-        x, y = _unpack_batch(batch)
-        x = x.to(device, non_blocking=True).float()
-        y = y.to(device, non_blocking=True).long()
-
-        if augment_fn is not None:
-            x = augment_fn(x)
-
-        optimizer.zero_grad(set_to_none=True)
-        logits = model(x)
-        loss = criterion(logits, y)
-        loss.backward()
-
-        if grad_clip is not None and grad_clip > 0:
-            nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
-
-        optimizer.step()
-        bs = y.size(0)
-        total_loss += float(loss.item()) * bs
-        total_samples += bs
-
-    return total_loss / max(total_samples, 1)
+    torch.use_deterministic_algorithms(True, warn_only=True)
 
 
 @torch.no_grad()
-def evaluate(
-    model: nn.Module,
-    loader: DataLoader,
-    criterion: nn.Module,
-    device: torch.device,
-) -> Dict[str, Any]:
-    """Evaluate model on `loader` and return loss, macro_f1, accuracy."""
+def evaluate(model, X, y, criterion, device, batch_size=512):
+    """Loss, accuracy, macro-F1 pada satu set data."""
     model.eval()
-    total_loss = 0.0
-    total_samples = 0
-    all_preds: List[np.ndarray] = []
-    all_targets: List[np.ndarray] = []
-
-    for batch in loader:
-        x, y = _unpack_batch(batch)
-        x = x.to(device, non_blocking=True).float()
-        y = y.to(device, non_blocking=True).long()
-
-        logits = model(x)
-        loss = criterion(logits, y)
-        preds = torch.argmax(logits, dim=-1)
-
-        bs = y.size(0)
-        total_loss += float(loss.item()) * bs
-        total_samples += bs
-        all_preds.append(preds.cpu().numpy())
-        all_targets.append(y.cpu().numpy())
-
-    y_true = np.concatenate(all_targets) if all_targets else np.array([], dtype=np.int64)
-    y_pred = np.concatenate(all_preds) if all_preds else np.array([], dtype=np.int64)
-    metrics = compute_classification_metrics(y_true, y_pred)
-    metrics["loss"] = total_loss / max(total_samples, 1)
-    return metrics
+    losses, preds = [], []
+    for i in range(0, len(X), batch_size):
+        out = model(X[i:i + batch_size])
+        losses.append(criterion(out, y[i:i + batch_size]).item() * len(out))
+        preds.append(out.argmax(1).cpu())
+    preds = torch.cat(preds).numpy()
+    y_np = y.cpu().numpy()
+    return sum(losses) / len(X), accuracy(y_np, preds), macro_f1(y_np, preds)
 
 
-def train_fold(
-    model: nn.Module,
-    train_loader: DataLoader,
-    val_loader: DataLoader,
-    test_loader: DataLoader,
-    cfg: Dict[str, Any],
-    device: torch.device,
-    checkpoint_path: Optional[str | Path] = None,
-    augment_fn: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
-) -> Dict[str, Any]:
-    """Train a single fold with early stopping, best checkpointing, and test eval."""
-    train_cfg = cfg.get("training", {})
-    epochs = int(train_cfg.get("epochs", 150))
-    grad_clip = train_cfg.get("grad_clip", 1.0)
-    label_smoothing = float(train_cfg.get("label_smoothing", 0.0))
+def train_one_fold(cfg, data, fold, seed, device, ckpt_path):
+    """Satu fold: latih sampai early stopping, muat checkpoint val-loss terbaik, evaluasi di test."""
+    tc, mc = cfg["train"], cfg["model"]
+    set_seed(seed)
+    parts = data.get_fold(fold, seed, tc["val_frac"])
+    # (n, T, C) -> (n, 1, T, C) agar sesuai input TinierHAR; semua data ditaruh di device (kecil)
+    X = {k: torch.from_numpy(v[0]).unsqueeze(1).to(device) for k, v in parts.items()}
+    y = {k: torch.from_numpy(v[1]).to(device) for k, v in parts.items()}
 
-    es_cfg = train_cfg.get("early_stopping", {})
-    early_stopping = EarlyStopping(
-        patience=int(es_cfg.get("patience", 15)),
-        min_delta=float(es_cfg.get("min_delta", 0.0)),
-    )
+    model = TinierHAR(data.n_channels, data.n_classes, **mc).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=tc["lr"])  # Paper Sec. 4: AdamW, lr 1e-3
+    if tc.get("scheduler", "plateau") == "cosine":  # E3 (opsional): cosine LR, tanpa memantau val loss
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=tc["epochs"])
+    else:  # Paper Sec. 4: ReduceLROnPlateau, factor 0.1, patience 7 (dipantau dari val loss)
+        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, factor=tc["lr_factor"], patience=tc["lr_patience"])
+    criterion = nn.CrossEntropyLoss()  # Paper Sec. 4; dipakai untuk val/test (val loss = dasar early stopping)
+    # E3 (opsional): label smoothing hanya untuk loss TRAINING, val loss tetap CE biasa
+    train_criterion = nn.CrossEntropyLoss(label_smoothing=tc.get("label_smoothing", 0.0))
+    augment = Augmenter(cfg.get("augment"))  # E2 (opsional): jitter / scaling / magnitude warp
 
-    # Label smoothing is applied ONLY on training loss (val/test use standard CE)
-    train_criterion = nn.CrossEntropyLoss(label_smoothing=label_smoothing)
-    eval_criterion = nn.CrossEntropyLoss()
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    n_train = len(X["train"])
+    best_loss, best_state, best_epoch, bad_epochs = float("inf"), None, 0, 0
+    history = []
+    t0 = time.time()
 
-    model = model.to(device)
-    optimizer = build_optimizer(model, cfg)
-    scheduler, sched_kind = build_scheduler(optimizer, cfg)
+    for epoch in range(1, tc["epochs"] + 1):
+        model.train()
+        perm = torch.randperm(n_train, generator=g).to(device)
+        train_loss = 0.0
+        for i in range(0, n_train, tc["batch_size"]):
+            idx = perm[i:i + tc["batch_size"]]
+            loss = train_criterion(model(augment(X["train"][idx])), y["train"][idx])
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            train_loss += loss.item() * len(idx)
+        val_loss, val_acc, val_f1 = evaluate(model, X["val"], y["val"], criterion, device)
+        scheduler.step() if tc.get("scheduler") == "cosine" else scheduler.step(val_loss)
+        history.append(dict(epoch=epoch, train_loss=train_loss / n_train, val_loss=val_loss,
+                            val_acc=val_acc, val_f1=val_f1, lr=optimizer.param_groups[0]["lr"]))
 
-    best_state: Optional[Dict[str, torch.Tensor]] = None
-    best_epoch = 0
-    best_val_loss = float("inf")
-    history: List[Dict[str, float]] = []
-
-    for epoch in range(1, epochs + 1):
-        train_loss = train_one_epoch(
-            model=model,
-            loader=train_loader,
-            optimizer=optimizer,
-            criterion=train_criterion,
-            device=device,
-            grad_clip=grad_clip,
-            augment_fn=augment_fn,
-        )
-        val_metrics = evaluate(model, val_loader, eval_criterion, device)
-        val_loss = val_metrics["loss"]
-
-        if sched_kind == "plateau":
-            scheduler.step(val_loss)
+        # Early stopping (patience 15) pada val loss; simpan bobot terbaik
+        if val_loss < best_loss:
+            best_loss, best_epoch, bad_epochs = val_loss, epoch, 0
+            best_state = copy.deepcopy(model.state_dict())
         else:
-            scheduler.step()
+            bad_epochs += 1
+            if bad_epochs >= tc["early_stop_patience"]:
+                break
 
-        improved = early_stopping.step(val_loss)
-        if improved:
-            best_val_loss = val_loss
-            best_epoch = epoch
-            best_state = {
-                k: v.detach().cpu().clone() for k, v in model.state_dict().items()
-            }
-            if checkpoint_path is not None:
-                ckpt_file = Path(checkpoint_path)
-                ckpt_file.parent.mkdir(parents=True, exist_ok=True)
-                torch.save(best_state, ckpt_file)
-
-        history.append(
-            {
-                "epoch": epoch,
-                "train_loss": train_loss,
-                "val_loss": val_loss,
-                "val_macro_f1": val_metrics["macro_f1"],
-                "val_accuracy": val_metrics["accuracy"],
-                "lr": float(optimizer.param_groups[0]["lr"]),
-            }
-        )
-
-        if early_stopping.should_stop:
-            break
-
-    if best_state is not None:
-        model.load_state_dict(best_state)
-
-    test_metrics = evaluate(model, test_loader, eval_criterion, device)
-    return {
-        "best_epoch": best_epoch,
-        "best_val_loss": float(best_val_loss),
-        "test_loss": float(test_metrics["loss"]),
-        "test_macro_f1": float(test_metrics["macro_f1"]),
-        "test_accuracy": float(test_metrics["accuracy"]),
-        "epochs_trained": len(history),
-        "history": history,
-    }
+    model.load_state_dict(best_state)
+    test_loss, test_acc, test_f1 = evaluate(model, X["test"], y["test"], criterion, device)
+    torch.save(best_state, ckpt_path)
+    return dict(
+        test_subjects=data.folds[fold], n_train=n_train, n_val=len(X["val"]), n_test=len(X["test"]),
+        best_epoch=best_epoch, epochs_run=len(history), val_loss=best_loss,
+        test_loss=test_loss, test_acc=test_acc, test_f1=test_f1,
+        seconds=time.time() - t0, history=history)
 
 
-def default_model_builder(
-    cfg: Dict[str, Any], n_channels: int, n_classes: int
-) -> nn.Module:
-    """Build TinierHAR model from `src.models`."""
-    from src.models import TinierHAR  # Imported lazily to decouple merge order
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dataset", required=True)
+    ap.add_argument("--seeds", type=int, nargs="+", default=[1, 2, 3, 4, 5])
+    ap.add_argument("--out", default="runs")
+    ap.add_argument("--data-root", default="data")
+    ap.add_argument("--config", default=None, help="YAML tambahan (override default/dataset), untuk eksperimen Fase 4")
+    ap.add_argument("--folds", type=int, nargs="+", default=None, help="hanya fold ini (default: semua)")
+    ap.add_argument("--quick", action="store_true", help="smoke test: 1 fold, 1 seed, 5 epoch")
+    args = ap.parse_args()
 
-    m_cfg = cfg.get("model", {})
-    return TinierHAR(
-        in_channels=n_channels,
-        num_classes=n_classes,
-        n_blocks=int(m_cfg.get("n_blocks", 4)),
-        gru_hidden=int(m_cfg.get("gru_hidden", 16)),
-        kernel_size=int(m_cfg.get("kernel_size", 5)),
-        use_conv=bool(m_cfg.get("use_conv", True)),
-        shortcut=bool(m_cfg.get("shortcut", True)),
-        use_gru=bool(m_cfg.get("use_gru", True)),
-        aggregation=str(m_cfg.get("aggregation", "attention")),
-    )
+    cfg = load_config(args.dataset, args.config)
+    if args.quick:
+        cfg["train"]["epochs"] = 5
+        cfg["name"] = "quick"
+        args.seeds = args.seeds[:1]
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
+    data = load_dataset(args.dataset, args.data_root)
+    folds = args.folds or range(1 if args.quick else len(data.folds))
+    exp_dir = Path(args.out) / args.dataset / cfg["name"]
+    exp_dir.mkdir(parents=True, exist_ok=True)
 
-def default_folds_builder(
-    cfg: Dict[str, Any], seed: int
-) -> Iterable[Tuple[int, DataLoader, DataLoader, DataLoader, int, int]]:
-    """Load dataset folds from `src.data`."""
-    ds_name = str(cfg.get("dataset", {}).get("name", "")).lower()
-    if ds_name == "pamap2":
-        from src.data.pamap2 import get_pamap2_folds
+    # Params & MACs dihitung sekali (tidak tergantung seed/fold)
+    info_model = TinierHAR(data.n_channels, data.n_classes, **cfg["model"])
+    info = dict(params=count_params(info_model), macs=count_macs(info_model, data.window, data.n_channels),
+                window=data.window, n_channels=data.n_channels, n_classes=data.n_classes, config=cfg)
+    (exp_dir / "model_info.json").write_text(json.dumps(info, indent=1))
+    print(f"[{args.dataset}/{cfg['name']}] device={device} params={info['params']} macs={info['macs']} "
+          f"folds={len(folds)} seeds={args.seeds}")
 
-        return get_pamap2_folds(cfg, seed=seed)
-
-    from src.data import get_dataset_folds
-
-    return get_dataset_folds(cfg, seed=seed)
-
-
-def run_experiment(
-    cfg: Dict[str, Any],
-    output_dir: str | Path,
-    model_builder: Optional[Callable[[Dict[str, Any], int, int], nn.Module]] = None,
-    folds_builder: Optional[
-        Callable[[Dict[str, Any], int], Iterable[Tuple[Any, ...]]]
-    ] = None,
-    augment_fn: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
-    device: Optional[torch.device] = None,
-) -> Dict[str, Any]:
-    """Run multi-seed cross-validation with atomic JSON resume support."""
-    out_path = Path(output_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
-    state_file = out_path / "state.json"
-
-    resume_enabled = bool(cfg.get("output", {}).get("resume", True))
-    state = load_json(state_file) if resume_enabled else {}
-    if "results" not in state:
-        state["results"] = {}
-
-    seeds: List[int] = [int(s) for s in cfg.get("seed_list", [1, 2, 3, 4, 5])]
-    if device is None:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-    m_builder = model_builder or default_model_builder
-    f_builder = folds_builder or default_folds_builder
-
-    for seed in seeds:
-        seed_key = str(seed)
-        if seed_key not in state["results"]:
-            state["results"][seed_key] = {"folds": {}}
-
-        seed_everything(seed)
-        for fold_item in f_builder(cfg, seed):
-            fold_id, train_loader, val_loader, test_loader, n_channels, n_classes = (
-                fold_item
-            )
-            fold_key = str(fold_id)
-
-            if fold_key in state["results"][seed_key]["folds"]:
+    for seed in args.seeds:
+        seed_dir = exp_dir / f"seed_{seed}"
+        seed_dir.mkdir(exist_ok=True)
+        for fold in folds:
+            result_path = seed_dir / f"fold_{fold}.json"
+            if result_path.exists():  # resume: fold ini sudah selesai
+                print(f"  seed {seed} fold {fold}: sudah ada, lewati")
                 continue
-
-            seed_everything(seed + int(fold_id) if str(fold_id).isdigit() else seed)
-            model = m_builder(cfg, n_channels, n_classes)
-            ckpt_path = out_path / "checkpoints" / f"seed_{seed}_fold_{fold_key}.pt"
-
-            t0 = time.time()
-            fold_res = train_fold(
-                model=model,
-                train_loader=train_loader,
-                val_loader=val_loader,
-                test_loader=test_loader,
-                cfg=cfg,
-                device=device,
-                checkpoint_path=ckpt_path,
-                augment_fn=augment_fn,
-            )
-            fold_res["elapsed_sec"] = round(time.time() - t0, 2)
-            # Omit full epoch history from state.json to keep resume file compact
-            compact_res = {k: v for k, v in fold_res.items() if k != "history"}
-            state["results"][seed_key]["folds"][fold_key] = compact_res
-            atomic_write_json(state_file, state)
-
-        fold_vals = list(state["results"][seed_key]["folds"].values())
-        if fold_vals:
-            f1s = [f["test_macro_f1"] for f in fold_vals]
-            accs = [f["test_accuracy"] for f in fold_vals]
-            state["results"][seed_key]["mean_macro_f1"] = float(np.mean(f1s))
-            state["results"][seed_key]["mean_accuracy"] = float(np.mean(accs))
-            atomic_write_json(state_file, state)
-
-    seed_f1s = [
-        v["mean_macro_f1"]
-        for v in state["results"].values()
-        if "mean_macro_f1" in v
-    ]
-    seed_accs = [
-        v["mean_accuracy"]
-        for v in state["results"].values()
-        if "mean_accuracy" in v
-    ]
-    summary = {
-        "dataset": cfg.get("dataset", {}).get("name", "unknown"),
-        "seeds": seeds,
-        "macro_f1_mean": float(np.mean(seed_f1s)) if seed_f1s else 0.0,
-        "macro_f1_std": float(np.std(seed_f1s)) if seed_f1s else 0.0,
-        "accuracy_mean": float(np.mean(seed_accs)) if seed_accs else 0.0,
-        "accuracy_std": float(np.std(seed_accs)) if seed_accs else 0.0,
-    }
-    state["summary"] = summary
-    atomic_write_json(state_file, state)
-    atomic_write_json(out_path / "summary.json", summary)
-    return state
-
-
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Train TinierHAR model.")
-    parser.add_argument("--config", type=str, required=True, help="Dataset YAML path")
-    parser.add_argument(
-        "--default", type=str, default="configs/default.yaml", help="Default YAML path"
-    )
-    parser.add_argument(
-        "--experiment", type=str, default=None, help="Optional experiment YAML path"
-    )
-    parser.add_argument(
-        "--output", type=str, default="runs/default", help="Output directory"
-    )
-    return parser.parse_args()
-
-
-def main() -> None:
-    args = parse_args()
-    cfg = load_config(args.config, args.default, args.experiment)
-    state = run_experiment(cfg, output_dir=args.output)
-    s = state["summary"]
-    print(
-        f"[{s['dataset']}] Macro-F1: {s['macro_f1_mean']*100:.2f}% ± "
-        f"{s['macro_f1_std']*100:.2f}% | Acc: {s['accuracy_mean']*100:.2f}% ± "
-        f"{s['accuracy_std']*100:.2f}%"
-    )
+            res = train_one_fold(cfg, data, fold, seed, device, seed_dir / f"fold_{fold}.pt")
+            res.update(dataset=args.dataset, exp=cfg["name"], seed=seed, fold=fold)
+            tmp = result_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(res))
+            tmp.rename(result_path)  # tulis atomik: file json ada = fold selesai utuh
+            print(f"  seed {seed} fold {fold} test={res['test_subjects']}: F1={res['test_f1']:.4f} "
+                  f"acc={res['test_acc']:.4f} best_ep={res['best_epoch']}/{res['epochs_run']} {res['seconds']:.0f}s")
+        f1s = [json.loads(p.read_text())["test_f1"] for p in sorted(seed_dir.glob("fold_*.json"))]
+        print(f"  == seed {seed}: macro F1 rata-rata {len(f1s)} fold = {np.mean(f1s):.4f}")
 
 
 if __name__ == "__main__":
