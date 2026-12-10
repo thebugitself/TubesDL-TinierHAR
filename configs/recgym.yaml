@@ -1,0 +1,6 @@
+# Dataset recgym. Angka paper dari Figure 2 (TinierHAR), untuk analisis.
+dataset: recgym
+paper:
+  f1: 92.0
+  params: 8300
+  macs: 319000
