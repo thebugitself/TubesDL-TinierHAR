@@ -1,0 +1,6 @@
+# Dataset rw. Angka paper dari Figure 2 (TinierHAR), untuk analisis.
+dataset: rw
+paper:
+  f1: 69.3
+  params: 18900
+  macs: 2200000

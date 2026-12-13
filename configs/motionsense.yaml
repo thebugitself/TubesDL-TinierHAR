@@ -1,0 +1,6 @@
+# Dataset motionsense. Angka paper dari Figure 2 (TinierHAR), untuk analisis.
+dataset: motionsense
+paper:
+  f1: 91.7
+  params: 11900
+  macs: 1300000

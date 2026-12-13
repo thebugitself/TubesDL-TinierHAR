@@ -1,0 +1,6 @@
+# Dataset wisdm. Angka paper dari Figure 2 (TinierHAR), untuk analisis.
+dataset: wisdm
+paper:
+  f1: 81.3
+  params: 5000
+  macs: 159400

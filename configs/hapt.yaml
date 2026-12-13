@@ -1,0 +1,6 @@
+# Dataset hapt. Angka paper dari Figure 2 (TinierHAR), untuk analisis.
+dataset: hapt
+paper:
+  f1: 82.6
+  params: 7500
+  macs: 697200

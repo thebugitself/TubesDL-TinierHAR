@@ -17,6 +17,10 @@ URLS = {
     "pamap2": f"{UCI}/231/pamap2+physical+activity+monitoring.zip",          # berisi zip bersarang (~690 MB)
     "dsads": f"{UCI}/256/daily+and+sports+activities.zip",
     # RecGym: UCI #1128 (slug pakai ':' dan akhiran '-7')
+    "dg": f"{UCI}/245/daphnet+freezing+of+gait.zip",
+    "hapt": f"{UCI}/341/smartphone+based+recognition+of+human+activities+and+postural+transitions.zip",
+    "oppo": f"{UCI}/226/opportunity+activity+recognition.zip",
+    # Tidak ada URL otomatis (unduh manual ke data/<nama>/, lihat README): uschad, skodar, wisdm, rw, motionsense, sho
     "recgym": f"{UCI}/1128/recgym:+gym+workouts+recognition+dataset+with+imu+and+capacitive+sensor-7.zip",
 }
 
@@ -50,7 +54,7 @@ def extract(zip_path, out):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("datasets", nargs="+", help="mhealth uci pamap2 dsads recgym | all")
+    ap.add_argument("datasets", nargs="+", help="mhealth uci pamap2 dsads recgym dg hapt oppo | all")
     ap.add_argument("--root", default="data")
     args = ap.parse_args()
     names = list(URLS) if "all" in args.datasets else args.datasets

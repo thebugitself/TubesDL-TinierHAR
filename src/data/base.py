@@ -114,3 +114,48 @@ class HARData:
             "n_test": int(is_test.sum()),
             "test_label_counts": np.bincount(self.y[is_test], minlength=self.n_classes).tolist(),
         }
+
+
+class RandomWindowCV(HARData):
+    """Mode "SOCV" kode resmi, dipakai SKODAR (hanya 1 subjek, tidak bisa dipisah per subjek).
+
+    Semua window (yang saling overlap) diacak, dibagi `n_folds` bagian sama besar; bagian ke-i = test,
+    sisanya 90% train / 10% val. Standardisasi memakai SEMUA baris (resmi: normalisasi sebelum split).
+    Konsekuensi: window test overlap dengan window train, jadi skor lebih optimis (dicatat di DISCREPANCIES).
+    `folds` = [0..n_folds-1] (nomor bagian), bukan daftar subjek.
+    """
+
+    def __init__(self, rec, folds, window, step=None):
+        super().__init__(rec, folds, window, step)
+        self.n_folds = len(folds)
+
+    def _split(self, i, seed, val_frac):
+        order = np.random.RandomState(seed).permutation(len(self.y))
+        part = len(order) // self.n_folds
+        start = i * part
+        end = (i + 1) * part if i < self.n_folds - 1 else len(order)
+        test_idx = order[start:end]
+        rest = np.concatenate([order[:start], order[end:]])
+        n_train = int((1 - val_frac) * len(rest))
+        return rest[:n_train], rest[n_train:], test_idx
+
+    def get_fold(self, i, seed, val_frac=0.1):
+        rec = self.rec
+        mean = rec.x.mean(0, dtype=np.float64)
+        std = rec.x.std(0, ddof=1, dtype=np.float64)
+        x_norm = ((rec.x - mean) / (std + np.finfo(float).eps)).astype(np.float32)
+        offsets = np.arange(self.window)
+        train_idx, val_idx, test_idx = self._split(i, seed, val_frac)
+        out = {}
+        for name, idx in [("train", train_idx), ("val", val_idx), ("test", test_idx)]:
+            out[name] = (x_norm[self.starts[idx][:, None] + offsets], self.y[idx])
+        return out
+
+    def describe_fold(self, i):
+        _, _, test_idx = self._split(i, seed=1, val_frac=0.1)
+        return {
+            "test_subjects": self.folds[i],
+            "n_train_val": int(len(self.y) - len(test_idx)),
+            "n_test": int(len(test_idx)),
+            "test_label_counts": np.bincount(self.y[test_idx], minlength=self.n_classes).tolist(),
+        }

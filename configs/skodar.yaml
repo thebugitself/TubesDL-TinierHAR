@@ -1,0 +1,6 @@
+# Dataset skodar. Angka paper dari Figure 2 (TinierHAR), untuk analisis.
+dataset: skodar
+paper:
+  f1: 97.7
+  params: 25800
+  macs: 2000000
