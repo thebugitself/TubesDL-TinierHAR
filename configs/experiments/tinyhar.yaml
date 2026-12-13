@@ -1,0 +1,7 @@
+name: tinyhar
+model:
+  type: tinyhar
+  filter_num: 20
+  nb_conv_layers: 4
+  filter_size: 5
+  dropout: 0.1
