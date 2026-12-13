@@ -8,6 +8,7 @@ import yaml
 from src.augment import Augmenter, jitter, magnitude_warp, scaling
 from src.data.base import HARData
 from src.metrics import count_params
+from src.models import build_model
 from src.models.tinierhar import TinierHAR
 from src.train import load_config, train_one_fold
 from tests.test_data import make_rec
@@ -47,7 +48,7 @@ def test_all_experiment_configs_load_and_build():
     for f in sorted(EXP_DIR.glob("*.yaml")):
         cfg = load_config("mhealth", f)
         assert cfg["name"] == yaml.safe_load(open(f))["name"] != "baseline"
-        TinierHAR(23, 12, **cfg["model"])  # semua kunci model dikenali
+        build_model(23, 12, cfg["model"])  # semua kunci model dikenali (termasuk type: tinyhar/deepconvlstm)
 
 
 @pytest.mark.parametrize("extra", [dict(train=dict(scheduler="cosine")), dict(train=dict(label_smoothing=0.1)),
