@@ -5,11 +5,21 @@ import json
 from pathlib import Path
 
 NB_DIR = Path(__file__).resolve().parents[1] / "notebooks"
-TITLES = {"mhealth": "MHEALTH", "uci": "UCI-HAR", "pamap2": "PAMAP2", "dsads": "DSADS", "recgym": "RECGYM"}
+TITLES = {"mhealth": "MHEALTH", "uci": "UCI-HAR", "pamap2": "PAMAP2", "dsads": "DSADS", "recgym": "RECGYM",
+          "dg": "DG (Daphnet)", "uschad": "USC-HAD", "skodar": "SKODAR", "hapt": "HAPT", "rw": "RealWorld (RW)",
+          "wisdm": "WISDM", "oppo": "OPPO (Opportunity)", "motionsense": "MotionSense", "sho": "SHO"}
+# dataset tanpa URL unduhan otomatis: unduh manual, taruh di Google Drive: MyDrive/tinierhar_data/<nama>/
+MANUAL = {"uschad": "https://sipi.usc.edu/had/", "skodar": "http://har-dataset.org/doku.php?id=wiki:dataset",
+          "wisdm": "https://www.cis.fordham.edu/wisdm/dataset.php (WISDM v1.1, WISDM_ar_v1.1.tar.gz)",
+          "rw": "https://www.uni-mannheim.de/dws/research/projects/activity-recognition/dataset/dataset-realworld/",
+          "motionsense": "https://www.kaggle.com/datasets/malekzadeh/motionsense-dataset",
+          "sho": "https://www.utwente.nl/en/eemcs/ps/research/dataset/"}
 NOTES = {
     "recgym": ("**Catatan RECGYM:** file zip RecGym di UCI korup (±60 MB pertama berisi nol). Unduh `RecGym.csv` "
                "dari Kaggle (zhaxidelebsz/10-gym-exercises-with-615-abstracted-features), taruh di Google Drive "
                "`MyDrive/RecGym.csv`, lalu jalankan sel *Siapkan data* di bawah (menyalin dari Drive)."),
+    **{k: f"**Catatan {k.upper()}:** tidak ada unduhan otomatis. Unduh manual dari {u}, ekstrak, lalu taruh isinya di "
+          f"Google Drive `MyDrive/tinierhar_data/{k}/`. Sel *Siapkan data* menyalinnya ke Colab." for k, u in MANUAL.items()},
     "dsads": "**Catatan DSADS:** server UCI kadang sangat lambat untuk file ini; jika gagal, ulangi sel download.",
 }
 
@@ -38,6 +48,11 @@ def run_notebook(ds):
 # Salin RecGym.csv dari Google Drive (unduhan UCI rusak, lihat catatan di atas)
 !mkdir -p /content/data/recgym && cp /content/drive/MyDrive/RecGym.csv /content/data/recgym/RecGym.csv
 !ls -la /content/data/recgym''')
+    elif ds in MANUAL:
+        data_cell = code(f"""
+# Salin data dari Google Drive (unduhan manual, lihat catatan di atas)
+!mkdir -p /content/data/{ds} && cp -r /content/drive/MyDrive/tinierhar_data/{ds}/. /content/data/{ds}/
+!ls /content/data/{ds}""")
     else:
         data_cell = code(f"!python scripts/download_data.py {ds} --root /content/data")
     cells = [
