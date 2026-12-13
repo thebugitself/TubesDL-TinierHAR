@@ -1,0 +1,6 @@
+# Dataset dg. Angka paper dari Figure 2 (TinierHAR), untuk analisis.
+dataset: dg
+paper:
+  f1: 69.0
+  params: 9500
+  macs: 1300000

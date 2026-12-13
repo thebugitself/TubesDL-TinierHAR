@@ -1,0 +1,6 @@
+# Dataset oppo. Angka paper dari Figure 2 (TinierHAR), untuk analisis.
+dataset: oppo
+paper:
+  f1: 37.0
+  params: 62200
+  macs: 4700000

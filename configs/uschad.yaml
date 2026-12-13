@@ -1,0 +1,6 @@
+# Dataset uschad. Angka paper dari Figure 2 (TinierHAR), untuk analisis.
+dataset: uschad
+paper:
+  f1: 73.5
+  params: 7500
+  macs: 1400000
