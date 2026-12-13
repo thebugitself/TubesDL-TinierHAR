@@ -1,9 +1,9 @@
 """Registrasi dan pemuat dataset HAR terpadu."""
 import importlib
 
-from .base import HARData, Recording
+from .base import HARData, RandomWindowCV, Recording
 
-_DATASET_MODULES = ("mhealth", "uci", "pamap2", "dsads", "recgym")
+_DATASET_MODULES = ("mhealth", "uci", "pamap2", "dsads", "recgym", "dg", "uschad", "hapt", "wisdm", "skodar", "rw", "oppo", "motionsense", "sho")
 DATASETS = {}
 
 for _mod_name in _DATASET_MODULES:
@@ -23,7 +23,8 @@ def load_dataset(name, data_root="data"):
         raise KeyError(f"Dataset '{name}' tidak ditemukan. Tersedia: {available}")
     m = DATASETS[name]
     rec = m.load(f"{data_root}/{name}")
-    return HARData(rec, m.FOLDS, window=int(m.WINDOW_SECONDS * m.FREQ))
+    cls = RandomWindowCV if getattr(m, "CV_MODE", "subject") == "random_windows" else HARData
+    return cls(rec, m.FOLDS, window=int(m.WINDOW_SECONDS * m.FREQ))
 
 
 def get_dataset_folds(cfg, seed=1):
