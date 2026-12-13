@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 import numpy as np
+from src.models import build_model
 import torch
 import torch.nn as nn
 import yaml
@@ -28,7 +29,6 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def load_config(dataset, extra_config=None):
-    """default.yaml <- configs/<dataset>.yaml <- --config (merge dict bersarang)."""
     def merge(a, b):
         for k, v in b.items():
             a[k] = merge(a.get(k, {}), v) if isinstance(v, dict) and isinstance(a.get(k), dict) else v
@@ -36,7 +36,10 @@ def load_config(dataset, extra_config=None):
     cfg = yaml.safe_load(open(ROOT / "configs/default.yaml"))
     cfg = merge(cfg, yaml.safe_load(open(ROOT / f"configs/{dataset}.yaml")))
     if extra_config:
-        cfg = merge(cfg, yaml.safe_load(open(extra_config)))
+        extra = yaml.safe_load(open(extra_config))
+        if "model" in extra and extra["model"].get("type", "tinierhar") != cfg["model"].get("type", "tinierhar"):
+            cfg["model"] = {}  # ganti penuh blok model agar argumen TinierHAR tidak bocor
+        cfg = merge(cfg, extra)
     return cfg
 
 
@@ -75,7 +78,7 @@ def train_one_fold(cfg, data, fold, seed, device, ckpt_path):
     X = {k: torch.from_numpy(v[0]).unsqueeze(1).to(device) for k, v in parts.items()}
     y = {k: torch.from_numpy(v[1]).to(device) for k, v in parts.items()}
 
-    model = TinierHAR(data.n_channels, data.n_classes, **mc).to(device)
+    model = build_model(data.n_channels, data.n_classes, mc).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=tc["lr"])  # Paper Sec. 4: AdamW, lr 1e-3
     if tc.get("scheduler", "plateau") == "cosine":  # E3 (opsional): cosine LR, tanpa memantau val loss
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=tc["epochs"])
@@ -151,7 +154,7 @@ def main():
     exp_dir.mkdir(parents=True, exist_ok=True)
 
     # Params & MACs dihitung sekali (tidak tergantung seed/fold)
-    info_model = TinierHAR(data.n_channels, data.n_classes, **cfg["model"])
+    info_model = build_model(data.n_channels, data.n_classes, cfg["model"])
     info = dict(params=count_params(info_model), macs=count_macs(info_model, data.window, data.n_channels),
                 window=data.window, n_channels=data.n_channels, n_classes=data.n_classes, config=cfg)
     (exp_dir / "model_info.json").write_text(json.dumps(info, indent=1))
